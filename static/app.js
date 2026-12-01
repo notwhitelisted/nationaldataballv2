@@ -1,4 +1,4 @@
-const state = { shortlist: null, betMode: "real", sport: "nfl", tab: "edges", edges: [], games: [], props: [], propLines: [], injuries: [], sort: {}, pending: null, odds: null };
+const state = { shortlist: null, betMode: "real", sport: "nfl", tab: "edges", edges: [], games: [], props: [], propLines: [], injuries: [], sort: {}, page: {}, pending: null, odds: null };
 const $ = (s) => document.querySelector(s);
 
 async function api(path, opts = {}) {
@@ -19,7 +19,8 @@ const spreadText = (home, away, m) => (m == null ? "–" : Math.abs(m) < 0.05 ? 
 const flags = (fs) => (fs || []).map((f) => `<span class="flag">${esc(f)}</span>`).join("");
 
 /** Render a sortable table. cols: [{label, get, html?, num?, wrap?}] */
-function table(el, cols, rows, key) {
+// pageSize (optional) shows that many rows at a time with Prev / Next below the table.
+function table(el, cols, rows, key, pageSize = 0) {
   const s = state.sort[key];
   const sorted = s
     ? [...rows].sort((a, b) => {
@@ -29,21 +30,37 @@ function table(el, cols, rows, key) {
         return (va > vb ? 1 : va < vb ? -1 : 0) * s.dir;
       })
     : rows;
-  el._rows = sorted;
   if (!sorted.length) {
+    el._rows = sorted;
     el.innerHTML = `<div class="empty">Nothing to show. Try Refresh data or loosen the filters.</div>`;
     return;
   }
+  const pages = pageSize ? Math.ceil(sorted.length / pageSize) : 1;
+  const page = Math.min(state.page[key] || 0, pages - 1);
+  const shown = pageSize ? sorted.slice(page * pageSize, (page + 1) * pageSize) : sorted;
+  el._rows = shown;
   const head = cols.map((c, i) => `<th data-i="${i}" class="${c.num ? "num" : ""}">${c.label}${s && s.i === i ? (s.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
-  const body = sorted
+  const body = shown
     .map((r, ri) => `<tr data-ri="${ri}">${cols.map((c) => `<td class="${c.num ? "num" : c.wrap ? "wrap" : ""}">${c.html ? c.html(r) : esc(c.get(r))}</td>`).join("")}</tr>`)
     .join("");
-  el.innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  const pager = pages > 1
+    ? `<div class="pager"><button data-page="-1" ${page === 0 ? "disabled" : ""}>‹ Prev</button>
+       <span class="muted">Page ${page + 1} of ${pages} · ${page * pageSize + 1}–${Math.min((page + 1) * pageSize, sorted.length)} of ${sorted.length}</span>
+       <button data-page="1" ${page === pages - 1 ? "disabled" : ""}>Next ›</button></div>`
+    : "";
+  el.innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>${pager}`;
+  el.querySelectorAll("[data-page]").forEach((b) => {
+    b.onclick = () => {
+      state.page[key] = page + +b.dataset.page;
+      table(el, cols, rows, key, pageSize);
+    };
+  });
   el.querySelectorAll("th").forEach((th) => {
     th.onclick = () => {
       const i = +th.dataset.i, cur = state.sort[key];
       state.sort[key] = { i, dir: cur && cur.i === i ? -cur.dir : -1 };
-      table(el, cols, rows, key);
+      state.page[key] = 0;
+      table(el, cols, rows, key, pageSize);
     };
   });
 }
@@ -244,6 +261,12 @@ async function loadInjuries() {
 
 // ---------------------------------------------------------------- Bets
 
+// P&L as a share of what was wagered (fees included); null while the bet is open.
+const betRoi = (b) => {
+  const cost = b.price * b.contracts + (b.fees || 0);
+  return b.pnl == null || !cost ? null : b.pnl / cost;
+};
+
 async function loadBets() {
   const { summary: s, bets, breakdown } = await api(`/api/bets?mode=${state.betMode}`);
   const card = (k, v, cls = "") => `<div class="card"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`;
@@ -271,19 +294,24 @@ async function loadBets() {
     table($(`#bd-${i}`), [{ label: k, get: (g) => g.group }, ...statCols], rows, `bd-${k}`));
   table($("#bets-table"), [
     { label: "Placed", get: (b) => b.created_at, html: (b) => when(b.created_at) },
-    { label: "Bet", get: (b) => b.description,
+    { label: "Bet", wrap: true, get: (b) => b.description,
       html: (b) => `${esc(b.description)}${b.mode === "paper" ? ' <span class="flag">paper</span>' : ""}${b.source === "kalshi" ? ' <span class="flag">from Kalshi</span>' : ""}` },
-    { label: "Edge", num: true, get: (b) => b.edge, html: (b) => pct(b.edge) },
-    { label: "Price", num: true, get: (b) => b.price, html: (b) => cents(b.price) },
+    // Wagered = what the position cost, fees included; price is the average fill.
+    { label: "Wagered", num: true, get: (b) => b.price * b.contracts + (b.fees || 0), html: (b) => money(b.price * b.contracts + (b.fees || 0)) },
+    { label: "Price", num: true, get: (b) => b.price, html: (b) => (b.price < 0.1 ? (b.price * 100).toFixed(1) + "¢" : cents(b.price)) },
+    { label: "Win / loss", get: (b) => b.status,
+      html: (b) => `<span class="${b.status === "won" ? "pos" : b.status === "lost" ? "neg" : "muted"}">${esc(b.status)}</span>` },
+    { label: "P&L", num: true, get: (b) => b.pnl, html: (b) => (b.pnl == null ? "–" : `<span class="${b.pnl >= 0 ? "pos" : "neg"}">${money(b.pnl)}</span>`) },
+    { label: "ROI", num: true, get: (b) => betRoi(b),
+      html: (b) => { const r = betRoi(b); return r == null ? "–" : `<span class="${r >= 0 ? "pos" : "neg"}">${pct(r, 0)}</span>`; } },
     { label: "Qty", num: true, get: (b) => b.contracts },
+    { label: "Edge", num: true, get: (b) => b.edge, html: (b) => pct(b.edge) },
     { label: "Fair", num: true, get: (b) => b.fair_prob, html: (b) => pct(b.fair_prob) },
     { label: "Close", num: true, get: (b) => b.close_price, html: (b) => cents(b.close_price) },
     { label: "CLV", num: true, get: (b) => (b.close_price == null ? null : b.close_price - b.price),
       html: (b) => (b.close_price == null ? "–" : `<span class="${b.close_price >= b.price ? "pos" : "neg"}">${signed((b.close_price - b.price) * 100, 0)}¢</span>`) },
-    { label: "Status", get: (b) => b.status },
-    { label: "P&L", num: true, get: (b) => b.pnl, html: (b) => (b.pnl == null ? "–" : `<span class="${b.pnl >= 0 ? "pos" : "neg"}">${money(b.pnl)}</span>`) },
     { label: "", get: () => 0, html: (b) => `<select data-settle="${b.id}"><option value="">set…</option><option>won</option><option>lost</option><option>void</option><option>open</option></select> <button data-del="${b.id}">✕</button>` },
-  ], bets, "bets");
+  ], bets, "bets", 25);
   const acct = await api("/api/kalshi/account");
   $("#kalshi-import").style.display = acct.configured ? "" : "none";
   $("#kalshi-balance").textContent = !acct.configured ? "Kalshi account not linked (see README)"
@@ -562,6 +590,7 @@ $("#bets-table").addEventListener("click", async (e) => {
 document.querySelectorAll("#bet-mode button").forEach((b) => {
   b.onclick = () => {
     state.betMode = b.dataset.mode;
+    state.page.bets = 0;
     document.querySelectorAll("#bet-mode button").forEach((x) => x.classList.toggle("active", x === b));
     loadBets();
   };
